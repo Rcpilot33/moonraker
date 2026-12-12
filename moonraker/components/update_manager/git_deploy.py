@@ -57,6 +57,12 @@ class GitDeploy(AppDeploy):
         storage = await super().initialize()
         await self.repo.restore_state(storage)
         self._is_valid = self.repo.is_valid()
+        # The K2 refresh interval can leave the old inferred label cached
+        # for a week. Recheck it during the normal startup refresh.
+        if self.name == "cartographer" and (
+            self.repo.current_version.inferred or self.repo.upstream_version.inferred
+        ):
+            self.last_refresh_time = 0.
         if not self.needs_refresh():
             self.repo.log_repo_info()
         return storage
@@ -83,6 +89,10 @@ class GitDeploy(AppDeploy):
                 self.log_info("Validity check for git repo passed")
             self._save_state()
 
+    async def _check_restart_requirements(self) -> None:
+        if self.name == "cartographer" and "klipper" in self.managed_services:
+            await self.cmd_helper.check_k2_restart()
+
     async def update(self) -> bool:
         await self.repo.wait_for_refresh()
         if not self._is_valid:
@@ -93,6 +103,7 @@ class GitDeploy(AppDeploy):
         if self.repo.is_current():
             # No need to update
             return False
+        await self._check_restart_requirements()
         self.cmd_helper.notify_update_response(
             f"Updating Application {self.name}...")
         dep_info = await self._collect_dependency_info()
@@ -109,6 +120,7 @@ class GitDeploy(AppDeploy):
                       hard: bool = False,
                       force_dep_update: bool = False
                       ) -> None:
+        await self._check_restart_requirements()
         self.notify_status("Attempting Repo Recovery...")
         dep_info = await self._collect_dependency_info()
         if hard:
@@ -137,6 +149,7 @@ class GitDeploy(AppDeploy):
         self.notify_status("Reinstall Complete", is_complete=True)
 
     async def rollback(self) -> bool:
+        await self._check_restart_requirements()
         dep_info = await self._collect_dependency_info()
         ret = await self.repo.rollback()
         if ret:
@@ -1072,7 +1085,7 @@ class GitRepo:
             'commits_behind': self.commits_behind,
             'commits_behind_count': self.commits_behind_count,
             'git_messages': self.git_messages,
-            'full_version_string': self.current_version.full_version,
+            'full_version_string': self.current_version.display_version,
             'pristine': no_untrk_src and not self.current_version.dirty,
             'corrupt': self.repo_corrupt,
             'warnings': self.repo_warnings,

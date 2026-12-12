@@ -252,9 +252,14 @@ class AppDeploy(BaseDeploy):
         machine: Machine = self.server.lookup_component("machine")
         is_full = self.cmd_helper.is_full_update()
         for svc in self.managed_services:
+            if svc == "klipper" and self.name == "cartographer":
+                self.cmd_helper.k2_restart_pending = True
             if is_full and svc != self.name:
                 self.notify_status(f"Service {svc} restart postponed...")
                 self.cmd_helper.add_pending_restart(svc)
+                continue
+            if svc == "klipper" and self.cmd_helper.k2_restart_pending:
+                await self.cmd_helper.restart_k2_klipper()
                 continue
             self.cmd_helper.remove_pending_restart(svc)
             self.notify_status(f"Restarting service {svc}...")

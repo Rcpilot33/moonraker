@@ -369,6 +369,11 @@ class UpdateManager:
                                 "Klippy Reconnected")
                         self.klippy_identified_evt = None
 
+                # Stock K2 Klipper has no AppDeploy updater to consume the
+                # postponed restart. Do it before Moonraker can restart itself.
+                if self.cmd_helper.k2_restart_pending:
+                    await self.cmd_helper.restart_k2_klipper()
+
                 # Update Moonraker
                 app_name = 'moonraker'
                 moon_updater = cast(AppDeploy, self.updaters["moonraker"])
@@ -380,10 +385,16 @@ class UpdateManager:
                     "Full Update Complete", is_complete=True)
             except Exception as e:
                 self.cmd_helper.set_full_complete(True)
+                if self.cmd_helper.k2_restart_pending:
+                    self.cmd_helper.notify_update_response(
+                        "Cartographer activation incomplete. Check Fluidd and "
+                        "power-cycle before homing or printing."
+                    )
                 self.cmd_helper.notify_update_response(
                     f"Error updating {app_name}: {e}", is_complete=True)
                 raise
             finally:
+                self.klippy_identified_evt = None
                 self.cmd_helper.clear_update_info()
             return "ok"
 
@@ -524,6 +535,10 @@ class UpdateManager:
                 await ret
 
 class CommandHelper:
+    K2_RESTART = pathlib.Path(
+        "/mnt/UDISK/root/k2-improvements/scripts/klippy_code_restart.sh"
+    )
+
     def __init__(
         self,
         config: ConfigHelper,
@@ -559,6 +574,7 @@ class CommandHelper:
         self.full_update: bool = False
         self.full_complete: bool = False
         self.pending_service_restarts: Set[str] = set()
+        self.k2_restart_pending = False
 
     def get_server(self) -> Server:
         return self.server
@@ -583,6 +599,43 @@ class CommandHelper:
         self.full_update = full
         self.full_complete = not self.full_update
         self.pending_service_restarts.clear()
+        self.k2_restart_pending = False
+
+    async def check_k2_restart(self) -> None:
+        helper = self.K2_RESTART
+        if not all(path.is_file() for path in (
+            helper, helper.with_name("firmware_restart.sh"),
+            helper.with_name("stock_nozzle_camera.sh")
+        )):
+            raise self.server.error(
+                "K2 protected restart unavailable. Update k2-improvements first.", 503
+            )
+        apis = self.server.lookup_component("klippy_apis")
+        status = await apis.query_objects({"print_stats": ["state"]}, default={})
+        state = status.get("print_stats", {}).get("state")
+        if state not in ("standby", "complete", "cancelled", "error"):
+            raise self.server.error(
+                "Cartographer update requires a confirmed idle printer.", 503
+            )
+
+    async def restart_k2_klipper(self) -> None:
+        self.notify_update_response("Starting protected K2 Cartographer restart...")
+        try:
+            await self.check_k2_restart()
+            # This helper owns the entire host reload, MCU reset and motor
+            # readiness sequence. Never retry it or fall back to a host restart.
+            await self.run_cmd(
+                f"/bin/sh {self.K2_RESTART}", timeout=900., attempts=1,
+                notify=True, log_stderr=True,
+                env=dict(os.environ, K2_DEFER_FIRMWARE_RESTART="0")
+            )
+        except Exception as exc:
+            raise self.server.error(
+                f"K2 Cartographer restart unverified ({exc}). "
+                "Check Fluidd and power-cycle before homing or printing."
+            ) from exc
+        self.remove_pending_restart("klipper")
+        self.k2_restart_pending = False
 
     def is_full_update(self) -> bool:
         return self.full_update
@@ -602,6 +655,7 @@ class CommandHelper:
         self.full_update = False
         self.full_complete = False
         self.pending_service_restarts.clear()
+        self.k2_restart_pending = False
 
     def needs_service_restart(self, svc_name: str) -> bool:
         return svc_name in self.pending_service_restarts

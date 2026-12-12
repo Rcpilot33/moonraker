@@ -51,6 +51,7 @@ GIT_VERSION_PATTERN = r"""
             [-_\.]?
             (?P<pre_n>[0-9]+)?
         )?
+        (?:\+k2\.(?P<k2_revision>[0-9]+))?                # K2 plugin revision
     )
     (?:
         (?:-(?P<dev_n>[0-9]+))                            # dev count
@@ -369,6 +370,8 @@ class GitVersion(BaseVersion):
             lbl = version_info["pre_l"][0].lower()
             self._extra_tup = (0, pre_conv.get(lbl, 0), int(version_info["pre_n"] or 0))
             self._release_type = ReleaseType(1 << pre_conv.get(lbl, 1))
+        if version_info["k2_revision"] is not None:
+            self._extra_tup += (int(version_info["k2_revision"]),)
         # All git versions are considered to have a dev part.  Contrary to python
         # versioning, a version with a dev number is greater than the same version
         # without one.
@@ -380,6 +383,21 @@ class GitVersion(BaseVersion):
             self._release_type = ReleaseType.FINAL
         self._is_inferred = version_info["inferred"] is not None
         self._is_dirty = version_info["dirty"] is not None
+
+    @property
+    def _exact_k2_tag(self) -> bool:
+        return "+k2." in self.tag.lower() and not self.dev_count and not self.inferred
+
+    @property
+    def short_version(self) -> str:
+        return self.tag if self._exact_k2_tag else super().short_version
+
+    @property
+    def display_version(self) -> str:
+        # Keep the raw git describe output in persistent storage and diagnostics.
+        if self._exact_k2_tag and not self.dirty:
+            return self.tag
+        return self.full_version
 
     @property
     def dirty(self) -> bool:
