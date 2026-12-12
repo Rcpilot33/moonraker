@@ -14,6 +14,7 @@ import shutil
 import threading
 import logging
 from dataclasses import dataclass
+from . import k2_dependencies
 
 # Annotation imports
 from typing import (
@@ -235,6 +236,10 @@ class AsyncPipExecutor:
         return parse_pip_version(resp)
 
     async def update_pip(self, version: str | None = None) -> None:
+        # Older Moonraker releases reload this module after the git pull.
+        # Protect the active K2 environment during that first update too.
+        if k2_dependencies.is_k2_pip(self.pip_cmd):
+            return
         if version is None:
             version = ".".join([str(part) for part in MAX_PIP_VERSION])
         shell_cmd = self.get_shell_cmd()
@@ -251,7 +256,15 @@ class AsyncPipExecutor:
         packages: Union[pathlib.Path, List[str]],
         sys_env_vars: Optional[Dict[str, Any]] = None
     ) -> None:
-        # Update python dependencies
+        if (
+            k2_dependencies.is_k2_pip(self.pip_cmd)
+            and isinstance(packages, pathlib.Path)
+            and packages.name == "moonraker-requirements.txt"
+        ):
+            await k2_dependencies.ensure(
+                self.server, packages, sys_env_vars, self.notify_callback
+            )
+            return
         args = prepare_install_args(packages)
         env: Optional[Dict[str, str]] = None
         if sys_env_vars is not None:

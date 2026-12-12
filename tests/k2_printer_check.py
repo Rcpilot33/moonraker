@@ -18,6 +18,12 @@ def main():
     sys.path.insert(0, str(source))
     from moonraker.components.update_manager.update_manager import CommandHelper
     from moonraker.utils.versions import GitVersion
+    from moonraker.utils import k2_dependencies
+
+    if Path(sys.prefix) != k2_dependencies.K2_ENV:
+        raise SystemExit("Run with /mnt/UDISK/root/moonraker-env/bin/python")
+    k2_dependencies.check_environment(source / "scripts/moonraker-requirements.txt")
+    print("All Moonraker Python requirements satisfied. Updater would skip pip.")
 
     printer = query("printer/info")
     print("Printer", printer["hostname"], printer["state"], "Python", sys.version)

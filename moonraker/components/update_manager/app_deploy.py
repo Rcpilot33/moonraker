@@ -15,7 +15,7 @@ import importlib
 from datetime import datetime, timezone
 from .common import AppType, Channel
 from .base_deploy import BaseDeploy
-from ...utils import pip_utils
+from ...utils import k2_dependencies, pip_utils
 from ...utils import json_wrapper as jsonw
 from ...utils.sysdeps_parser import SysDepsParser
 
@@ -379,9 +379,21 @@ class AppDeploy(BaseDeploy):
             self.log_exc("Error updating packages")
             return
 
+    def _is_k2_moonraker(self) -> bool:
+        return self.name == "moonraker" and self.virtualenv == k2_dependencies.K2_ENV
+
     async def _update_python_requirements(
         self, requirements: Union[pathlib.Path, List[str]]
     ) -> None:
+        if self._is_k2_moonraker():
+            if not isinstance(requirements, pathlib.Path):
+                raise self.server.error("Expected a K2 Moonraker requirements file")
+            # Propagate errors so GitDeploy does not restart into a failed update.
+            await k2_dependencies.ensure(
+                self.server, requirements, self.pip_env_vars,
+                self.cmd_helper.notify_update_response
+            )
+            return
         if self.pip_cmd is None:
             return
         if self.name == "moonraker":
@@ -459,7 +471,9 @@ class AppDeploy(BaseDeploy):
         )
         if packages:
             await self._install_packages(packages)
-        if modules:
+        # A previous pull may have advanced Git before dependency validation
+        # failed. Check the installed versions even on a subsequent code-only pull.
+        if modules or self._is_k2_moonraker():
             await self._update_python_requirements(self.python_reqs or modules)
         npm_hash: Optional[str] = dep_info["npm_hash"]
         ret = await self._check_need_update(npm_hash, self.npm_pkg_json)
