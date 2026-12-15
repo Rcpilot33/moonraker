@@ -15,7 +15,7 @@ import pathlib
 import shutil
 from ..utils import ServerError, get_unix_peer_credentials
 from ..utils import json_wrapper as jsonw
-from ..common import KlippyState, RequestType
+from ..common import BaseRemoteConnection, KlippyState, RequestType, WebRequest
 
 # Annotation imports
 from typing import (
@@ -32,7 +32,7 @@ from typing import (
     Union
 )
 if TYPE_CHECKING:
-    from ..common import WebRequest, APITransport, BaseRemoteConnection
+    from ..common import APITransport
     from ..confighelper import ConfigHelper
     from .klippy_apis import KlippyAPI
     from .file_manager.file_manager import FileManager
@@ -55,6 +55,11 @@ RESERVED_ENDPOINTS = [
 CACHE_EXCLUSIONS = {
     "configfile": ["config", "settings"]
 }
+
+# The K2 installer checks the source revision before acknowledging this update.
+K2_SUBSCRIPTION_VERSION = 1
+SNAPSHOT_RETRY_DELAY = 5.
+SNAPSHOT_RETRY_MAX = 300.
 
 INIT_TIME = .25
 LOG_ATTEMPT_INTERVAL = int(2. / INIT_TIME + .5)
@@ -93,6 +98,10 @@ class KlippyConnection:
         self._state: KlippyState = KlippyState.DISCONNECTED
         self._state.set_message("Klippy Disconnected")
         self.subscriptions: Dict[APITransport, Subscription] = {}
+        self._upstream_subscription: Optional[Subscription] = {}
+        self._refresh_task: Optional[asyncio.Task] = None
+        self._config_snapshot: Optional[Tuple[Dict[str, Any], List[str]]] = None
+        self._snapshot_task: Optional[asyncio.Task] = None
         self.subscription_cache: Dict[str, Dict[str, Any]] = {}
         # Setup remote methods accessible to Klippy.  Note that all
         # registered remote methods should be of the notification type,
@@ -472,6 +481,11 @@ class KlippyConnection:
                     self.server.send_event("server:klippy_shutdown")
             else:
                 await self._verify_klippy_requirements()
+                if self._config_snapshot is None and self.is_ready():
+                    logging.warning("Klipper config snapshot unavailable, retrying")
+                    self._snapshot_task = self.event_loop.create_task(
+                        self._recover_config_snapshot()
+                    )
                 # register methods with klippy
                 for method in self.klippy_reg_methods:
                     try:
@@ -508,11 +522,11 @@ class KlippyConnection:
                 f"to printer.cfg for full Moonraker functionality.")
         if "virtual_sdcard" not in self._missing_reqs:
             # Update the gcode path
-            query_res = await self.klippy_apis.query_objects(
-                {'configfile': None}, default=None)
+            query_res = await self._query_config()
             if query_res is None:
                 logging.info("Unable to set SD Card path")
             else:
+                self._remember_config(query_res)
                 config = query_res.get('configfile', {}).get('config', {})
                 vsd_config = config.get('virtual_sdcard', {})
                 vsd_path = vsd_config.get('path', None)
@@ -524,6 +538,60 @@ class KlippyConnection:
                     logging.info(
                         "Configuration for [virtual_sdcard] not found,"
                         " unable to set SD Card path")
+
+    async def _query_config(self) -> Optional[Dict[str, Any]]:
+        try:
+            result = await asyncio.wait_for(
+                self.klippy_apis.query_objects({"configfile": None}, default=None),
+                timeout=20.
+            )
+        except (asyncio.TimeoutError, ServerError):
+            return None
+        cfg = result.get("configfile") if isinstance(result, dict) else None
+        if not isinstance(cfg, dict) or not isinstance(cfg.get("config"), dict):
+            return None
+        return result
+
+    def _remember_config(self, status: Dict[str, Any]) -> None:
+        # Only called for full configfile replies. Keep the live field names
+        # (including vendor additions), never the values of those fields.
+        cfg = status.get("configfile")
+        if not isinstance(cfg, dict):
+            return
+        keys = CACHE_EXCLUSIONS["configfile"]
+        if not all(isinstance(cfg.get(k), dict) and cfg[k] for k in keys):
+            return
+        required = {"warnings", "save_config_pending", "save_config_pending_items"}
+        if not required.issubset(cfg):
+            return
+        self._config_snapshot = (
+            {k: cfg[k] for k in keys}, [k for k in cfg if k not in keys]
+        )
+        logging.info("Klipper config snapshot ready")
+
+    async def _recover_config_snapshot(self) -> None:
+        writer = self.writer
+        delay = SNAPSHOT_RETRY_DELAY
+        try:
+            while self._config_snapshot is None:
+                await asyncio.sleep(delay)
+                if (writer is not self.writer or not self.is_connected()
+                        or not self.is_ready() or not self.server.is_running()
+                        or self._config_snapshot is not None):
+                    return
+                # Avoid an extra full query while a client is subscribing or
+                # printing. A normal full subscription can seed the snapshot.
+                if self.subscription_lock.locked() or self.is_printing():
+                    continue
+                result = await self._query_config()
+                if (writer is not self.writer or not self.is_connected()
+                        or not self.is_ready()):
+                    return
+                if result and self._config_snapshot is None:
+                    self._remember_config(result)
+                delay = min(delay * 2, SNAPSHOT_RETRY_MAX)
+        finally:
+            self._snapshot_task = None
 
     def _process_command(self, cmd: Dict[str, Any]) -> None:
         method = cmd.get('method', None)
@@ -617,90 +685,143 @@ class KlippyConnection:
                         "klippy_connection:gcode_received", script)
             return await self._request_standard(web_request)
 
+    def _combined_subscription(self, requested: Subscription) -> Subscription:
+        fields: Dict[str, Optional[Set[str]]] = {}
+        for sub in (requested, *self.subscriptions.values()):
+            for obj, items in sub.items():
+                if items is None:
+                    fields[obj] = None
+                else:
+                    selected = fields.setdefault(obj, set())
+                    if selected is not None:
+                        selected.update(items)
+        return {obj: sorted(items) if items is not None else None
+                for obj, items in fields.items()}
+
     async def _request_subscripton(self, web_request: WebRequest) -> Dict[str, Any]:
+        writer = self.writer
         async with self.subscription_lock:
-            args = web_request.get_args()
             conn = web_request.get_subscribable()
             if conn is None:
                 raise self.server.error(
                     "No connection associated with subscription request"
                 )
-            # if the connection has an existing subscription pop it off
-            self.subscriptions.pop(conn, None)
-            requested_sub: Subscription = args.get('objects', {})
-            all_subs: Subscription = dict(requested_sub)
-            # Build the subscription request from a superset of all client subscriptions
-            for sub in self.subscriptions.values():
-                for obj, items in sub.items():
-                    if obj in all_subs:
-                        prev_items = all_subs[obj]
-                        if items is None or prev_items is None:
-                            all_subs[obj] = None
-                        else:
-                            uitems = list(set(prev_items) | set(items))
-                            all_subs[obj] = uitems
-                    else:
-                        all_subs[obj] = items
-            args['objects'] = all_subs
-            args['response_template'] = {'method': "process_status_update"}
-
-            result = await self._request_standard(web_request, 20.0)
-
-            # prune the status response
-            pruned_status: Dict[str, Dict[str, Any]] = {}
-            status_diff: Dict[str, Dict[str, Any]] = {}
-            all_status: Dict[str, Dict[str, Any]] = result['status']
-            for obj, fields in all_status.items():
-                # Diff the current cache, then update the cache
-                if obj in self.subscription_cache:
-                    cached_status = self.subscription_cache[obj]
-                    for field_name, value in fields.items():
-                        if field_name not in cached_status:
-                            continue
-                        if value != cached_status[field_name]:
-                            status_diff.setdefault(obj, {})[field_name] = value
-                if obj in CACHE_EXCLUSIONS:
-                    # Make a shallow copy so we can pop off fields we want to
-                    # exclude from the cache without modifying the return value
-                    fields_to_cache = dict(fields)
-                    removed: List[str] = []
-                    for excluded_field in CACHE_EXCLUSIONS[obj]:
-                        if excluded_field in fields_to_cache:
-                            removed.append(excluded_field)
-                            del fields_to_cache[excluded_field]
-                    if removed:
-                        logging.debug(
-                            "Removed excluded fields from subscription cache: "
-                            f"{obj}: {removed}"
-                        )
-                    self.subscription_cache[obj] = fields_to_cache
-                else:
-                    self.subscription_cache[obj] = fields
-                # Prune Response
-                if obj in requested_sub:
-                    valid_fields = requested_sub[obj]
-                    if valid_fields is None:
-                        pruned_status[obj] = fields
-                    else:
-                        pruned_status[obj] = {
-                            k: v for k, v in fields.items() if k in valid_fields
-                        }
-            if status_diff:
-                # The response to the status request contains changed data, so it
-                # is necessary to manually push the status update to existing
-                # subscribers
-                logging.debug(
-                    f"Detected status difference during subscription: {status_diff}"
-                )
-                self._process_status_update(result["eventtime"], status_diff)
-            for obj_name in list(self.subscription_cache.keys()):
-                # Prune the cache to match the current status response
-                if obj_name not in all_status:
-                    del self.subscription_cache[obj_name]
-            result['status'] = pruned_status
-            if requested_sub:
-                self.subscriptions[conn] = requested_sub
+            if writer is not self.writer or not self.is_connected():
+                raise ServerError("Klippy Host not connected", 503)
+            if isinstance(conn, BaseRemoteConnection) and conn.is_closed:
+                raise ServerError("Client connection closed", 503)
+            previous = self.subscriptions.pop(conn, None)
+            requested = web_request.get_args().get("objects", {})
+            try:
+                combined = self._combined_subscription(requested)
+                result = await self._apply_subscription(web_request, combined, requested)
+            except (Exception, asyncio.CancelledError):
+                # Preserve the last successful selection if this update failed.
+                if writer is self.writer and self.is_connected():
+                    closed = isinstance(conn, BaseRemoteConnection) and conn.is_closed
+                    if previous and not closed:
+                        self.subscriptions[conn] = previous
+                    self._schedule_subscription_refresh()
+                raise
+            # A transport can close while its subscription reply is pending.
+            if isinstance(conn, BaseRemoteConnection) and conn.is_closed:
+                self._schedule_subscription_refresh()
+            elif requested:
+                self.subscriptions[conn] = requested
             return result
+
+    async def _apply_subscription(
+        self, request: WebRequest, combined: Subscription, requested_sub: Subscription
+    ) -> Dict[str, Any]:
+        writer = self.writer
+        args = request.get_args()
+        # Keep the original selection for downstream filtering. Only the
+        # request across the Klipper socket needs the narrower selection.
+        snapshot = self._config_snapshot if self.is_ready() else None
+        cached: Dict[str, Any] = {}
+        upstream = combined
+        if snapshot is not None and "configfile" in combined:
+            static, live = snapshot
+            selection = combined["configfile"]
+            if selection is None:
+                cached = static
+                upstream = dict(combined, configfile=live)
+            else:
+                cached = {k: static[k] for k in selection if k in static}
+                selected = [k for k in selection if k not in static]
+                upstream = dict(combined, configfile=selected)
+        args["objects"] = upstream
+        args["response_template"] = {"method": "process_status_update"}
+        # A timeout leaves the upstream selection unknown.
+        self._upstream_subscription = None
+        try:
+            result = await self._request_standard(request, 20.0)
+        finally:
+            args["objects"] = combined
+        if writer is not self.writer or not self.is_connected():
+            raise ServerError("Klippy Host disconnected", 503)
+        if cached:
+            if self._config_snapshot is not snapshot or not self.is_ready():
+                raise ServerError("Klippy changed during subscription", 503)
+            result["status"].setdefault("configfile", {}).update(cached)
+            logging.debug("Restored %d static config fields", len(cached))
+        elif (self._config_snapshot is None and self.is_ready()
+              and "configfile" in combined and combined["configfile"] is None):
+            self._remember_config(result["status"])
+        self._upstream_subscription = combined
+        # prune the status response
+        pruned_status: Dict[str, Dict[str, Any]] = {}
+        status_diff: Dict[str, Dict[str, Any]] = {}
+        all_status: Dict[str, Dict[str, Any]] = result['status']
+        for obj, fields in all_status.items():
+            # Diff the current cache, then update the cache
+            if obj in self.subscription_cache:
+                cached_status = self.subscription_cache[obj]
+                for field_name, value in fields.items():
+                    if field_name not in cached_status:
+                        continue
+                    if value != cached_status[field_name]:
+                        status_diff.setdefault(obj, {})[field_name] = value
+            if obj in CACHE_EXCLUSIONS:
+                # Make a shallow copy so we can pop off fields we want to
+                # exclude from the cache without modifying the return value
+                fields_to_cache = dict(fields)
+                removed: List[str] = []
+                for excluded_field in CACHE_EXCLUSIONS[obj]:
+                    if excluded_field in fields_to_cache:
+                        removed.append(excluded_field)
+                        del fields_to_cache[excluded_field]
+                if removed:
+                    logging.debug(
+                        "Removed excluded fields from subscription cache: "
+                        f"{obj}: {removed}"
+                    )
+                self.subscription_cache[obj] = fields_to_cache
+            else:
+                self.subscription_cache[obj] = fields
+            # Prune Response
+            if obj in requested_sub:
+                valid_fields = requested_sub[obj]
+                if valid_fields is None:
+                    pruned_status[obj] = fields
+                else:
+                    pruned_status[obj] = {
+                        k: v for k, v in fields.items() if k in valid_fields
+                    }
+        if status_diff:
+            # The response to the status request contains changed data, so it
+            # is necessary to manually push the status update to existing
+            # subscribers
+            logging.debug(
+                f"Detected status difference during subscription: {status_diff}"
+            )
+            self._process_status_update(result["eventtime"], status_diff)
+        for obj_name in list(self.subscription_cache.keys()):
+            # Prune the cache to match the current status response
+            if obj_name not in all_status:
+                del self.subscription_cache[obj_name]
+        result['status'] = pruned_status
+        return result
 
     async def _request_standard(
         self, web_request: WebRequest, timeout: Optional[float] = None
@@ -717,7 +838,30 @@ class KlippyConnection:
             self.pending_requests.pop(base_request.id, None)
 
     def remove_subscription(self, conn: APITransport) -> None:
-        self.subscriptions.pop(conn, None)
+        if self.subscriptions.pop(conn, None) is not None:
+            self._schedule_subscription_refresh()
+
+    def _schedule_subscription_refresh(self) -> None:
+        if self.is_connected() and self.server.is_running() and self._refresh_task is None:
+            self._refresh_task = self.event_loop.create_task(self._refresh_subscription())
+
+    async def _refresh_subscription(self) -> None:
+        try:
+            while True:
+                async with self.subscription_lock:
+                    if not self.is_connected() or not self.server.is_running():
+                        return
+                    combined = self._combined_subscription({})
+                    if combined == self._upstream_subscription:
+                        return
+                    request = WebRequest("objects/subscribe", {})
+                    await self._apply_subscription(request, combined, {})
+                    # Another client may have closed while awaiting the response.
+        except ServerError:
+            if self.is_connected() and self.server.is_running():
+                logging.exception("Failed to refresh Klippy object subscription")
+        finally:
+            self._refresh_task = None
 
     def is_connected(self) -> bool:
         return self.writer is not None and not self.closing
@@ -761,6 +905,17 @@ class KlippyConnection:
         await self.event_loop.run_in_thread(_do_file_op)
 
     async def _on_connection_closed(self) -> None:
+        self._config_snapshot = None
+        if self._snapshot_task is not None:
+            self._snapshot_task.cancel()
+            await asyncio.gather(self._snapshot_task, return_exceptions=True)
+            self._snapshot_task = None
+        if self._refresh_task is not None:
+            task = self._refresh_task
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            self._refresh_task = None
+        self._upstream_subscription = {}
         self._klippy_identified = False
         self._klippy_initializing = False
         self._klippy_started = False
