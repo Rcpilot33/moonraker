@@ -714,7 +714,9 @@ class KlippyConnection:
             requested = web_request.get_args().get("objects", {})
             try:
                 combined = self._combined_subscription(requested)
-                result = await self._apply_subscription(web_request, combined, requested)
+                result = await self._apply_subscription(
+                    web_request, combined, requested
+                )
             except (Exception, asyncio.CancelledError):
                 # Preserve the last successful selection if this update failed.
                 if writer is self.writer and self.is_connected():
@@ -842,8 +844,13 @@ class KlippyConnection:
             self._schedule_subscription_refresh()
 
     def _schedule_subscription_refresh(self) -> None:
-        if self.is_connected() and self.server.is_running() and self._refresh_task is None:
-            self._refresh_task = self.event_loop.create_task(self._refresh_subscription())
+        if (
+            self.is_connected() and self.server.is_running()
+            and self._refresh_task is None
+        ):
+            self._refresh_task = self.event_loop.create_task(
+                self._refresh_subscription()
+            )
 
     async def _refresh_subscription(self) -> None:
         try:
