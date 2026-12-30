@@ -57,6 +57,7 @@ if TYPE_CHECKING:
     _T = TypeVar("_T")
 
 VALID_GCODE_EXTS = ['.gcode', '.g', '.gco', '.ufp', '.nc']
+K2_METADATA_QUEUE_VERSION = 1
 METADATA_SCRIPT = os.path.abspath(os.path.join(
     os.path.dirname(__file__), "metadata.py"))
 WATCH_FLAGS = iFlags.CREATE | iFlags.DELETE | iFlags.MODIFY \
@@ -2579,6 +2580,8 @@ class MetadataStorage:
             fname, (path_info, mevt) = \
                 list(self.pending_requests.items())[0]
             if self._has_valid_data(fname, path_info):
+                # Metadata may have become current while this file waited.
+                del self.pending_requests[fname]
                 mevt.set()
                 continue
             ufp_path: Optional[str] = path_info.get('ufp_path', None)
